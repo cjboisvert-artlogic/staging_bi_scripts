@@ -1,0 +1,769 @@
+"""
+Minimal BigQuery OAuth query runner.
+
+What this does:
+- Authenticates to BigQuery using OAuth user credentials (cached locally),
+  or a service account when GOOGLE_APPLICATION_CREDENTIALS is set.
+- Exposes `run_query` for arbitrary SQL.
+- Exposes `load_chargebee_subscription_events` (from Downgrade_report) for Chargebee
+  subscription event history used for upgrade/downgrade analysis.
+"""
+
+import os
+import pandas as pd
+from google.cloud import bigquery
+from google.oauth2 import service_account
+import pydata_google_auth
+
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+CREDENTIALS_CACHE = os.path.join(SCRIPT_DIR, ".gbq_credentials")
+SCOPES = ["https://www.googleapis.com/auth/bigquery"]
+
+
+def get_gbq_credentials():
+    """Authenticate with OAuth and cache credentials locally."""
+    return pydata_google_auth.get_user_credentials(
+        SCOPES,
+        credentials_cache=pydata_google_auth.cache.ReadWriteCredentialsCache(
+            dirname=CREDENTIALS_CACHE
+        ),
+    )
+
+
+def _get_bigquery_client(project_id: str = "artlogicdata") -> bigquery.Client:
+    """Same pattern as Downgrade_report/load_downgrades.py: SA if set, else OAuth."""
+    credentials_path = os.getenv("GOOGLE_APPLICATION_CREDENTIALS")
+    if credentials_path and os.path.exists(credentials_path):
+        credentials = service_account.Credentials.from_service_account_file(
+            credentials_path,
+            scopes=["https://www.googleapis.com/auth/cloud-platform"],
+        )
+    else:
+        credentials = get_gbq_credentials()
+    return bigquery.Client(credentials=credentials, project=project_id)
+
+
+def run_query(query: str, project_id: str = "artlogicdata"):
+    """
+    Run a SQL query in BigQuery and return a pandas DataFrame.
+
+    Args:
+        query: SQL query string.
+        project_id: GCP project used for the BigQuery client.
+    """
+    client = _get_bigquery_client(project_id=project_id)
+    return client.query(query).to_dataframe()
+
+
+def load_chargebee_subscription_events(project_id: str = "artlogicdata") -> pd.DataFrame:
+    """
+    Load Chargebee subscription events from BigQuery (flattened line-item rows).
+
+    Copied from Downgrade_report/load_downgrades.py — `chargebee.event_metadata` joined to
+    `chargebee.event`, with `subscription_items` unnested. Used for downstream upgrade /
+    downgrade tagging (not applied here).
+    """
+    query = """
+    WITH subscription_events AS (
+      SELECT *
+      FROM `chargebee.event_metadata`
+      WHERE name = 'subscription'
+        AND _fivetran_deleted IS FALSE
+    )
+
+    SELECT
+      -- Event info
+      e.id AS event_id,
+      e.event_type,
+      CAST(e.occurred_at AS INT64) AS occurred_at,
+      TIMESTAMP_SECONDS(CAST(e.occurred_at AS INT64)) AS occurred_at_timestamp,
+
+      -- Subscription top-level fields
+      JSON_VALUE(se.value, '$.id') AS subscription_id,
+      JSON_VALUE(se.value, '$.customer_id') AS customer_id,
+      JSON_VALUE(se.value, '$.status') AS status,
+      JSON_VALUE(se.value, '$.currency_code') AS currency_code,
+      JSON_VALUE(se.value, '$.billing_period_unit') AS billing_period_unit,
+
+      CAST(JSON_VALUE(se.value, '$.billing_period') AS INT64) AS billing_period,
+      CAST(JSON_VALUE(se.value, '$.mrr') AS INT64) AS mrr,
+      CAST(JSON_VALUE(se.value, '$.updated_at') AS INT64) AS updated_at,
+      TIMESTAMP_SECONDS(CAST(JSON_VALUE(se.value, '$.updated_at') AS INT64)) AS updated_at_timestamp,
+      CAST(JSON_VALUE(se.value, '$.activated_at') AS INT64) AS activated_at,
+      CAST(JSON_VALUE(se.value, '$.current_term_start') AS INT64) AS current_term_start,
+      CAST(JSON_VALUE(se.value, '$.current_term_end') AS INT64) AS current_term_end,
+      CAST(JSON_VALUE(se.value, '$.next_billing_at') AS INT64) AS next_billing_at,
+
+      CAST(JSON_VALUE(se.value, '$.auto_close_invoices') AS BOOL) AS auto_close_invoices,
+      CAST(JSON_VALUE(se.value, '$.create_pending_invoices') AS BOOL) AS create_pending_invoices,
+      CAST(JSON_VALUE(se.value, '$.deleted') AS BOOL) AS deleted,
+      CAST(JSON_VALUE(se.value, '$.decommissioned') AS BOOL) AS decommissioned,
+
+      -- Shipping address (nested object)
+      JSON_VALUE(se.value, '$.shipping_address.city') AS shipping_city,
+      JSON_VALUE(se.value, '$.shipping_address.company') AS shipping_company,
+      JSON_VALUE(se.value, '$.shipping_address.country') AS shipping_country,
+      JSON_VALUE(se.value, '$.shipping_address.state') AS shipping_state,
+
+      -- Subscription items (array)
+      JSON_VALUE(item, '$.item_price_id') AS item_price_id,
+      JSON_VALUE(item, '$.item_type') AS item_type,
+      CAST(JSON_VALUE(item, '$.quantity') AS INT64) AS quantity,
+      CAST(JSON_VALUE(item, '$.unit_price') AS INT64) AS unit_price,
+      CAST(JSON_VALUE(item, '$.amount') AS INT64) AS amount,
+      CAST(JSON_VALUE(item, '$.free_quantity') AS INT64) AS free_quantity
+
+    FROM subscription_events se
+
+    INNER JOIN `chargebee.event` e
+      ON e.id = se.event_id
+
+    -- Unnest subscription_items array
+    LEFT JOIN UNNEST(JSON_QUERY_ARRAY(se.value, '$.subscription_items')) AS item
+
+    WHERE e._fivetran_deleted IS FALSE
+      AND e.event_type LIKE '%subscription%'
+      AND e.event_type NOT IN ('subscription_renewal_reminder', 'subscription_cancellation_reminder')
+    """
+
+    print("Connecting to Google BigQuery for Chargebee subscription events...")
+    client = _get_bigquery_client(project_id=project_id)
+    credentials_path = os.getenv("GOOGLE_APPLICATION_CREDENTIALS")
+    if credentials_path and os.path.exists(credentials_path):
+        print("Using service account authentication...")
+    else:
+        print("Using cached user credentials...")
+
+    return client.query(query).to_dataframe()
+
+
+def load_chargebee_customer_parent_map(project_id: str = "artlogicdata") -> pd.DataFrame:
+    """Map Chargebee customer_id to logo key (parent if set, else customer)."""
+    q = """
+    SELECT id AS customer_id, cf_parent_customer_id AS parent_customer_id
+    FROM `chargebee.customer`
+    WHERE _fivetran_deleted IS FALSE
+    """
+    df = run_query(q, project_id=project_id)
+    if df.empty:
+        return pd.DataFrame(columns=["customer_id", "effective_customer_id"])
+    df["customer_id"] = df["customer_id"].astype(str)
+    parent = df["parent_customer_id"].astype(str).str.strip()
+    has_parent = parent.notna() & (parent != "") & (parent.str.lower() != "nan")
+    df["effective_customer_id"] = df["customer_id"]
+    df.loc[has_parent, "effective_customer_id"] = parent.loc[has_parent]
+    return df[["customer_id", "effective_customer_id"]]
+
+
+def compute_item_deltas(before_items: dict, after_items: dict) -> dict:
+    """Same as Downgrade_report/load_downgrades.py — compare subscription item dicts."""
+    before_keys = set(before_items.keys())
+    after_keys = set(after_items.keys())
+
+    removed = sorted(before_keys - after_keys)
+    added = sorted(after_keys - before_keys)
+
+    qty_decreased = []
+    qty_increased = []
+    for k in sorted(before_keys & after_keys):
+        bq = int(before_items[k].get("quantity", 0) or 0)
+        aq = int(after_items[k].get("quantity", 0) or 0)
+        if aq < bq:
+            qty_decreased.append({"item_price_id": k, "before_quantity": bq, "after_quantity": aq})
+        elif aq > bq:
+            qty_increased.append({"item_price_id": k, "before_quantity": bq, "after_quantity": aq})
+
+    return {
+        "removed_item_price_ids": removed,
+        "added_item_price_ids": added,
+        "quantity_decreases": qty_decreased,
+        "quantity_increases": qty_increased,
+    }
+
+
+def build_chargebee_snapshots(chargebee_events: pd.DataFrame) -> pd.DataFrame:
+    """Aggregate flattened event rows into one row per event with an `items` dict (Downgrade_report pattern)."""
+    if chargebee_events is None or len(chargebee_events) == 0:
+        return pd.DataFrame()
+
+    df = chargebee_events.copy()
+    if "occurred_at_timestamp" in df.columns:
+        df["occurred_at_timestamp"] = pd.to_datetime(df["occurred_at_timestamp"], utc=True, errors="coerce")
+    if "updated_at_timestamp" in df.columns:
+        df["updated_at_timestamp"] = pd.to_datetime(df["updated_at_timestamp"], utc=True, errors="coerce")
+
+    group_cols = [
+        "event_id",
+        "customer_id",
+        "subscription_id",
+        "event_type",
+        "occurred_at_timestamp",
+        "updated_at_timestamp",
+        "status",
+        "currency_code",
+        "billing_period_unit",
+        "billing_period",
+        "mrr",
+    ]
+
+    def agg_items(g: pd.DataFrame) -> dict:
+        items = {}
+        g_items = g[g["item_price_id"].notna()].copy()
+        if len(g_items) == 0:
+            return items
+        for item_price_id, gg in g_items.groupby("item_price_id"):
+            items[str(item_price_id)] = {
+                "quantity": int(pd.to_numeric(gg["quantity"], errors="coerce").fillna(0).sum()),
+                "amount": int(pd.to_numeric(gg["amount"], errors="coerce").fillna(0).sum()),
+                "item_type": gg["item_type"].dropna().astype(str).iloc[0] if gg["item_type"].notna().any() else None,
+                "unit_price": int(pd.to_numeric(gg["unit_price"], errors="coerce").fillna(0).iloc[0])
+                if "unit_price" in gg.columns and len(gg) > 0
+                else None,
+            }
+        return items
+
+    snapshots = (
+        df.groupby(group_cols, dropna=False)
+        .apply(agg_items)
+        .reset_index(name="items")
+    )
+
+    snapshots = snapshots.sort_values(
+        ["subscription_id", "occurred_at_timestamp", "updated_at_timestamp", "event_id"],
+        ascending=[True, True, True, True],
+    )
+    return snapshots
+
+
+def _movement_event_ts(row: pd.Series) -> pd.Timestamp:
+    o = row.get("occurred_at_timestamp")
+    u = row.get("updated_at_timestamp")
+    if pd.notna(o):
+        return o
+    return u
+
+
+def _format_movement_line(
+    ts,
+    direction: str,
+    movement_type: str,
+    item_price_id: str,
+    qty_detail: str | None = None,
+) -> str:
+    if pd.notna(ts):
+        ts_s = pd.Timestamp(ts).isoformat()
+    else:
+        ts_s = "unknown_ts"
+    base = f"{ts_s} | {direction} | {movement_type} | {item_price_id}"
+    if qty_detail:
+        base += f" | {qty_detail}"
+    return base
+
+
+def extract_subscription_movements(snapshots: pd.DataFrame) -> pd.DataFrame:
+    """
+    Compare consecutive subscription snapshots; each add / qty+ counts as upgrade,
+    each remove / qty− counts as downgrade.
+    """
+    if snapshots is None or len(snapshots) == 0:
+        return pd.DataFrame(
+            columns=[
+                "customer_id",
+                "subscription_id",
+                "event_id",
+                "event_type",
+                "ts",
+                "kind",
+                "line_text",
+            ]
+        )
+
+    rows_out = []
+    for _, sub_grp in snapshots.groupby("subscription_id", sort=False):
+        sub_grp = sub_grp.sort_values(
+            ["occurred_at_timestamp", "updated_at_timestamp", "event_id"],
+            ascending=[True, True, True],
+        )
+        prev_items: dict = {}
+        for _, row in sub_grp.iterrows():
+            after_items = row["items"] if isinstance(row["items"], dict) else {}
+            deltas = compute_item_deltas(prev_items, after_items)
+            ts = _movement_event_ts(row)
+            event_id = row.get("event_id")
+            event_type = row.get("event_type")
+            customer_id = row.get("customer_id")
+            if customer_id is None or (isinstance(customer_id, float) and pd.isna(customer_id)):
+                prev_items = after_items
+                continue
+            customer_id = str(customer_id)
+            subscription_id = str(row.get("subscription_id", ""))
+
+            for pid in deltas["added_item_price_ids"]:
+                rows_out.append(
+                    {
+                        "customer_id": customer_id,
+                        "subscription_id": subscription_id,
+                        "event_id": event_id,
+                        "event_type": event_type,
+                        "ts": ts,
+                        "kind": "upgrade",
+                        "line_text": _format_movement_line(ts, "upgrade", "add_item", str(pid)),
+                    }
+                )
+            for d in deltas["quantity_increases"]:
+                pid = d["item_price_id"]
+                qd = f"qty {d['before_quantity']}->{d['after_quantity']}"
+                rows_out.append(
+                    {
+                        "customer_id": customer_id,
+                        "subscription_id": subscription_id,
+                        "event_id": event_id,
+                        "event_type": event_type,
+                        "ts": ts,
+                        "kind": "upgrade",
+                        "line_text": _format_movement_line(ts, "upgrade", "qty_increase", str(pid), qd),
+                    }
+                )
+            for pid in deltas["removed_item_price_ids"]:
+                rows_out.append(
+                    {
+                        "customer_id": customer_id,
+                        "subscription_id": subscription_id,
+                        "event_id": event_id,
+                        "event_type": event_type,
+                        "ts": ts,
+                        "kind": "downgrade",
+                        "line_text": _format_movement_line(ts, "downgrade", "remove_item", str(pid)),
+                    }
+                )
+            for d in deltas["quantity_decreases"]:
+                pid = d["item_price_id"]
+                qd = f"qty {d['before_quantity']}->{d['after_quantity']}"
+                rows_out.append(
+                    {
+                        "customer_id": customer_id,
+                        "subscription_id": subscription_id,
+                        "event_id": event_id,
+                        "event_type": event_type,
+                        "ts": ts,
+                        "kind": "downgrade",
+                        "line_text": _format_movement_line(ts, "downgrade", "qty_decrease", str(pid), qd),
+                    }
+                )
+
+            prev_items = after_items
+
+    return pd.DataFrame(rows_out)
+
+
+def aggregate_movements_to_logo(movements: pd.DataFrame, parent_map: pd.DataFrame) -> pd.DataFrame:
+    """Roll up movement rows to effective_customer_id with counts and string-aggregated lines."""
+    if movements is None or len(movements) == 0:
+        return pd.DataFrame(
+            columns=[
+                "effective_customer_id",
+                "upgrade_movement_count",
+                "downgrade_movement_count",
+                "upgrade_movements",
+                "downgrade_movements",
+                "first_upgrade_event_ts",
+                "last_upgrade_event_ts",
+                "first_downgrade_event_ts",
+                "last_downgrade_event_ts",
+            ]
+        )
+
+    m = movements.merge(parent_map, on="customer_id", how="left")
+    m["effective_customer_id"] = m["effective_customer_id"].fillna(m["customer_id"])
+
+    out_rows = []
+    for eid, g in m.groupby("effective_customer_id", sort=True):
+        g = g.sort_values("ts")
+        up = g[g["kind"] == "upgrade"]
+        down = g[g["kind"] == "downgrade"]
+        out_rows.append(
+            {
+                "effective_customer_id": eid,
+                "upgrade_movement_count": len(up),
+                "downgrade_movement_count": len(down),
+                "upgrade_movements": " || ".join(up["line_text"].tolist()) if len(up) else None,
+                "downgrade_movements": " || ".join(down["line_text"].tolist()) if len(down) else None,
+                "first_upgrade_event_ts": up["ts"].min() if len(up) else pd.NaT,
+                "last_upgrade_event_ts": up["ts"].max() if len(up) else pd.NaT,
+                "first_downgrade_event_ts": down["ts"].min() if len(down) else pd.NaT,
+                "last_downgrade_event_ts": down["ts"].max() if len(down) else pd.NaT,
+            }
+        )
+    return pd.DataFrame(out_rows)
+
+
+def build_logo_subscription_movement_stats(
+    project_id: str = "artlogicdata",
+    chargebee_events: pd.DataFrame | None = None,
+) -> pd.DataFrame:
+    """Build snapshots from events, extract movements, aggregate to logo (effective customer)."""
+    raw = chargebee_events if chargebee_events is not None else load_chargebee_subscription_events(project_id=project_id)
+    snapshots = build_chargebee_snapshots(raw)
+    movements = extract_subscription_movements(snapshots)
+    parent_map = load_chargebee_customer_parent_map(project_id=project_id)
+    return aggregate_movements_to_logo(movements, parent_map)
+
+
+# Product mix (from accounting_detail_accounting_category_1) for website vs database bundle logic.
+_WEBSITE_ACCOUNTING_CATEGORIES = frozenset(
+    {
+        "Artlogic : Artlogic Websites",
+        "Artlogic : Exhibit-E",
+    }
+)
+_DATABASE_ACCOUNTING_CATEGORIES = frozenset(
+    {
+        "Artlogic : Artlogic Databases",
+        "Artlogic: Artlogic Databases",
+        "Artlogic : GalleryManager",
+        "Artlogic : Artbase",
+        "Artlogic : ArtBase",
+    }
+)
+
+
+def _norm_accounting_category(val) -> str | None:
+    if val is None or (isinstance(val, float) and pd.isna(val)):
+        return None
+    s = str(val).strip()
+    if not s or s.lower() == "nan":
+        return None
+    return s
+
+
+def _product_mix_label(categories: set[str | None]) -> str:
+    """
+    Classify logo product mix from distinct accounting_detail_accounting_category_1 values
+    across all line items / subscriptions.
+
+    website_only: every distinct category is in the website set (Websites, Exhibit-E).
+    database_only: every distinct category is in the database set.
+    bundle: at least one website-category and one database-category SKU.
+    """
+    cleaned = {_norm_accounting_category(c) for c in categories}
+    cleaned.discard(None)
+    if not cleaned:
+        return "unknown"
+
+    in_web = cleaned & _WEBSITE_ACCOUNTING_CATEGORIES
+    in_db = cleaned & _DATABASE_ACCOUNTING_CATEGORIES
+    unknown = cleaned - _WEBSITE_ACCOUNTING_CATEGORIES - _DATABASE_ACCOUNTING_CATEGORIES
+
+    if in_web and in_db:
+        return "bundle"
+    if unknown:
+        if in_web or in_db:
+            return "bundle_plus_other"
+        return "other"
+    if in_web and not in_db:
+        return "website_only"
+    if in_db and not in_web:
+        return "database_only"
+    return "other"
+
+
+def _pick_customer_type_column(df: pd.DataFrame) -> str | None:
+    candidates = [
+        "cf_customer_type",
+        "cf_artlogic_customer_type",
+        "customer_type",
+        "property_customer_type",
+    ]
+    for c in candidates:
+        if c in df.columns:
+            return c
+    for c in df.columns:
+        cl = c.lower()
+        if "customer_type" in cl or cl.endswith("_customer_segment"):
+            return c
+    return None
+
+
+def _pick_cancel_reason_column(df: pd.DataFrame) -> str | None:
+    for c in (
+        "bq_subscription_cancel_reason",
+        "subscription_cancel_reason",
+        "cancel_reason",
+        "cancellation_reason",
+        "cancel_reason_code",
+    ):
+        if c in df.columns:
+            return c
+    return None
+
+
+def _first_non_null(series: pd.Series):
+    s = series.dropna()
+    return s.iloc[0] if len(s) else None
+
+
+def get_logo_churn_since_2024(
+    project_id: str = "artlogicdata",
+    include_subscription_movements: bool = True,
+) -> pd.DataFrame:
+    """
+    Return logo-level churn since 2024-01-01.
+
+    Logic:
+    - effective_customer_id = parent_customer_id when present, else customer_id
+    - subscription-level status is derived from line-items
+    - logo churned only when ALL subscriptions are cancelled
+    - churn date = latest cancellation date across that logo's cancelled subscriptions
+
+    Output columns include: company, customer_type, first_subscription_activation_date,
+    logo_churn_date, last_cancellation_reason (from Chargebee subscription at last cancel),
+    product_mix (website_only / database_only / bundle / … from accounting categories),
+    and all_accounting_categories (distinct categories across all SKUs).
+
+    When include_subscription_movements is True, loads Chargebee subscription events once,
+    derives per-logo upgrade/downgrade movement counts and string-aggregated lines (with
+    event timestamps), and merges onto each churned row.
+    """
+    query = """
+    SELECT
+      fv.*,
+      c.cf_parent_customer_id AS parent_customer_id,
+      c.company AS chargebee_company,
+      s.cancel_reason AS bq_subscription_cancel_reason
+    FROM FIN_vws.vw_CB_subs_linelevel_v2 fv
+    LEFT JOIN chargebee.customer c
+      ON fv.customer_id = c.id
+    LEFT JOIN `chargebee.subscription` s
+      ON fv.subscription_id = s.id
+      AND s._fivetran_deleted IS FALSE
+    WHERE c._fivetran_deleted IS FALSE
+    """
+    df = run_query(query, project_id=project_id)
+
+    if df.empty:
+        return df
+
+    # Parent roll-up key for logo-level analysis.
+    parent = df.get("parent_customer_id")
+    parent = parent.astype(str).str.strip() if parent is not None else pd.Series("", index=df.index)
+    has_parent = parent.notna() & (parent != "") & (parent.str.lower() != "nan")
+    df["effective_customer_id"] = df["customer_id"].astype(str)
+    df.loc[has_parent, "effective_customer_id"] = parent.loc[has_parent]
+
+    # Customer type (gallery, collector, etc.) — prefer explicit Chargebee custom field if present.
+    ctype_col = _pick_customer_type_column(df)
+    if ctype_col:
+        df["customer_type"] = df[ctype_col]
+    else:
+        df["customer_type"] = None
+
+    # Normalize status text.
+    df["status_norm"] = df["status"].astype(str).str.strip().str.lower()
+
+    # Pick the best available cancellation date column.
+    candidate_cancel_cols = [
+        "subscription_cancelled_date",
+        "subscription_canceled_date",
+        "cancelled_at",
+        "canceled_at",
+        "subscription_updated_date",
+        "updated_at_timestamp",
+    ]
+    cancel_col = next((c for c in candidate_cancel_cols if c in df.columns), None)
+    if cancel_col is not None:
+        df["cancel_date"] = pd.to_datetime(df[cancel_col], errors="coerce").dt.date
+    else:
+        df["cancel_date"] = pd.NaT
+
+    # First subscription activation at logo level (earliest line-level activation).
+    act_col = "subscription_activated_date" if "subscription_activated_date" in df.columns else None
+    if act_col:
+        df["_activation_dt"] = pd.to_datetime(df[act_col], errors="coerce")
+    else:
+        df["_activation_dt"] = pd.NaT
+
+    reason_col = _pick_cancel_reason_column(df)
+
+    # Roll line-items -> subscriptions.
+    sub_agg: dict = {
+        "has_active": ("status_norm", lambda s: (s == "active").any()),
+        "all_cancelled": ("status_norm", lambda s: s.isin(["cancelled", "canceled"]).all()),
+        "subscription_cancel_date": ("cancel_date", "max"),
+        "_activation_dt": ("_activation_dt", "min"),
+    }
+    if "accounting_detail_accounting_category_1" in df.columns:
+        sub_agg["accounting_categories"] = (
+            "accounting_detail_accounting_category_1",
+            lambda s: {_norm_accounting_category(x) for x in s},
+        )
+    if reason_col:
+        sub_agg["subscription_cancel_reason"] = (reason_col, _first_non_null)
+
+    subscription_rollup = (
+        df.groupby(["effective_customer_id", "subscription_id"], as_index=False).agg(**sub_agg)
+    )
+    subscription_rollup["is_cancelled_subscription"] = (
+        (~subscription_rollup["has_active"]) & subscription_rollup["all_cancelled"]
+    )
+
+    # Distinct product categories across all subscriptions per logo (for bundle / website / database).
+    if "accounting_categories" in subscription_rollup.columns:
+
+        def _union_category_sets(series: pd.Series) -> set:
+            out: set = set()
+            for v in series:
+                if isinstance(v, set):
+                    out |= v
+                elif v is not None and not (isinstance(v, float) and pd.isna(v)):
+                    out.add(_norm_accounting_category(v))
+            out.discard(None)
+            return out
+
+        logo_cats = (
+            subscription_rollup.groupby("effective_customer_id", group_keys=False)["accounting_categories"]
+            .apply(_union_category_sets)
+            .reset_index(name="all_accounting_categories")
+        )
+    else:
+        u = subscription_rollup["effective_customer_id"].unique()
+        logo_cats = pd.DataFrame(
+            {
+                "effective_customer_id": u,
+                "all_accounting_categories": [set() for _ in range(len(u))],
+            }
+        )
+
+    # Roll subscriptions -> logos.
+    logo_rollup = (
+        subscription_rollup.groupby("effective_customer_id", as_index=False)
+        .agg(
+            total_subscriptions=("subscription_id", "nunique"),
+            cancelled_subscriptions=("is_cancelled_subscription", "sum"),
+            logo_churn_date=("subscription_cancel_date", "max"),
+            first_subscription_activation_date=("_activation_dt", "min"),
+        )
+    )
+    logo_rollup["is_logo_churned"] = (
+        (logo_rollup["total_subscriptions"] > 0)
+        & (logo_rollup["cancelled_subscriptions"] == logo_rollup["total_subscriptions"])
+    )
+
+    # Customer type at logo: prefer non-null across rows (same parent should match).
+    if ctype_col:
+        ct = df.groupby("effective_customer_id", as_index=False).agg(
+            customer_type=(ctype_col, _first_non_null),
+        )
+        logo_rollup = logo_rollup.merge(ct, on="effective_customer_id", how="left")
+    else:
+        logo_rollup["customer_type"] = None
+
+    # Company name (one value per logo).
+    if "chargebee_company" in df.columns:
+        co = (
+            df.groupby("effective_customer_id", as_index=False)["chargebee_company"]
+            .agg(company=("chargebee_company", _first_non_null))
+        )
+        logo_rollup = logo_rollup.merge(co, on="effective_customer_id", how="left")
+
+    logo_rollup = logo_rollup.merge(logo_cats, on="effective_customer_id", how="left")
+    logo_rollup["product_mix"] = logo_rollup["all_accounting_categories"].apply(
+        lambda x: _product_mix_label(x if isinstance(x, set) else set())
+    )
+
+    churned = logo_rollup[logo_rollup["is_logo_churned"]].copy()
+    churned["logo_churn_date"] = pd.to_datetime(churned["logo_churn_date"], errors="coerce").dt.date
+    churned["first_subscription_activation_date"] = pd.to_datetime(
+        churned["first_subscription_activation_date"], errors="coerce"
+    ).dt.date
+
+    # Last cancellation reason: from subscription(s) whose cancel date equals logo churn date.
+    if reason_col and "subscription_cancel_reason" in subscription_rollup.columns:
+        subs = subscription_rollup[subscription_rollup["is_cancelled_subscription"]].merge(
+            churned[["effective_customer_id", "logo_churn_date"]],
+            on="effective_customer_id",
+            how="inner",
+        )
+        subs["_scd"] = pd.to_datetime(subs["subscription_cancel_date"], errors="coerce").dt.date
+        subs = subs[subs["_scd"] == subs["logo_churn_date"]]
+        last_reason = (
+            subs.groupby("effective_customer_id")["subscription_cancel_reason"]
+            .apply(
+                lambda s: " | ".join(
+                    dict.fromkeys(x for x in s.dropna().astype(str).unique() if x.strip())
+                )
+                or None
+            )
+            .reset_index(name="last_cancellation_reason")
+        )
+        churned = churned.merge(last_reason, on="effective_customer_id", how="left")
+    else:
+        churned["last_cancellation_reason"] = None
+
+    churned = churned[churned["logo_churn_date"] >= pd.to_datetime("2024-01-01").date()].copy()
+
+    if include_subscription_movements:
+        raw_events = load_chargebee_subscription_events(project_id=project_id)
+        mov_stats = build_logo_subscription_movement_stats(
+            project_id=project_id, chargebee_events=raw_events
+        )
+        if len(mov_stats) > 0:
+            churned = churned.merge(mov_stats, on="effective_customer_id", how="left")
+        else:
+            for c, default in (
+                ("upgrade_movement_count", 0),
+                ("downgrade_movement_count", 0),
+                ("upgrade_movements", None),
+                ("downgrade_movements", None),
+                ("first_upgrade_event_ts", pd.NaT),
+                ("last_upgrade_event_ts", pd.NaT),
+                ("first_downgrade_event_ts", pd.NaT),
+                ("last_downgrade_event_ts", pd.NaT),
+            ):
+                churned[c] = default
+        if "upgrade_movement_count" in churned.columns:
+            churned["upgrade_movement_count"] = (
+                pd.to_numeric(churned["upgrade_movement_count"], errors="coerce").fillna(0).astype(int)
+            )
+        if "downgrade_movement_count" in churned.columns:
+            churned["downgrade_movement_count"] = (
+                pd.to_numeric(churned["downgrade_movement_count"], errors="coerce").fillna(0).astype(int)
+            )
+
+    if "all_accounting_categories" in churned.columns:
+        churned["all_accounting_categories"] = churned["all_accounting_categories"].apply(
+            lambda x: ", ".join(sorted(x)) if isinstance(x, set) and len(x) else None
+        )
+
+    # Tidy column order for output.
+    preferred = [
+        "effective_customer_id",
+        "company",
+        "customer_type",
+        "first_subscription_activation_date",
+        "logo_churn_date",
+        "last_cancellation_reason",
+        "product_mix",
+        "all_accounting_categories",
+        "upgrade_movement_count",
+        "downgrade_movement_count",
+        "first_upgrade_event_ts",
+        "last_upgrade_event_ts",
+        "first_downgrade_event_ts",
+        "last_downgrade_event_ts",
+        "upgrade_movements",
+        "downgrade_movements",
+        "total_subscriptions",
+        "cancelled_subscriptions",
+    ]
+    ordered = [c for c in preferred if c in churned.columns]
+    rest = [c for c in churned.columns if c not in ordered]
+    churned = churned[ordered + rest]
+
+    return churned.sort_values("logo_churn_date", ascending=True).reset_index(drop=True)
+
+
+if __name__ == "__main__":
+    logo_churn_df = get_logo_churn_since_2024()
+    print(logo_churn_df.head())
+    print(f"\nTotal churned logos since 2024: {len(logo_churn_df)}")
